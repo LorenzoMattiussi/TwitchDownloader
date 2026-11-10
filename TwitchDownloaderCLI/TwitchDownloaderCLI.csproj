@@ -23,4 +23,10 @@
     <ProjectReference Include="..\TwitchDownloaderCore\TwitchDownloaderCore.csproj" />
   </ItemGroup>
 
+  <!-- Batch chat download helper, copied next to the published executable. -->
+  <ItemGroup>
+    <None Update="DownloadChats.bat" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="DownloadChats.ps1" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
