@@ -196,6 +196,17 @@ namespace TwitchDownloaderCore.TwitchObjects
         public string gameBoxArtUrl { get; set; }
     }
 
+    /// <summary>
+    /// A segment of a VOD that Twitch's Audio Recognition muted, as reported by the Helix Get Videos endpoint.
+    /// Offsets are in seconds from the beginning of the VOD, the same origin as <see cref="VideoChapter.startMilliseconds"/>.
+    /// </summary>
+    [DebuggerDisplay("{offset}s +{duration}s")]
+    public class MutedSegment
+    {
+        public int offset { get; set; }
+        public int duration { get; set; }
+    }
+
     public class Video
     {
         public string title { get; set; }
@@ -208,6 +219,11 @@ namespace TwitchDownloaderCore.TwitchObjects
         public int viewCount { get; set; }
         public string game { get; set; }
         public List<VideoChapter> chapters { get; set; } = new();
+        /// <summary>
+        /// Segments Twitch muted in the VOD, or null when the VOD has none, when the video is a clip,
+        /// or when the Twitch API could not be queried.
+        /// </summary>
+        public List<MutedSegment> muted_segments { get; set; }
 
 #region DeprecatedProperties
         [Obsolete("Used only by chats from before 8d521f7a78222bec187b56c3c747909d240add21.")]

@@ -182,6 +182,16 @@ namespace TwitchDownloaderCore
                         });
                     }
                 }
+
+                // Muted segments are only stored in json chats and can be added after the chat was
+                // downloaded, so refresh them without discarding the existing data when the request fails
+                if (_updateOptions.OutputFormat is ChatFormat.Json)
+                {
+                    if (await TwitchHelper.GetVideoMutedSegmentsAsync(videoId, _progress, cancellationToken) is { } mutedSegments)
+                    {
+                        chatRoot.video.muted_segments = mutedSegments;
+                    }
+                }
             }
             else
             {

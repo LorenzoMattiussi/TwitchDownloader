@@ -21,6 +21,7 @@ Also can concatenate/combine/merge Transport Stream files, either those parts do
     - [Boolean flags](#boolean-flags)
     - [Enum flag arguments](#enum-flag-arguments)
     - [Time durations](#time-durations)
+    - [Muted segments](#muted-segments)
     - [Rendering prerequisites](#rendering-prerequisites)
     - [TSMerge notes](#tsmerge-notes)
 
@@ -145,6 +146,8 @@ Path to temporary folder for cache.
 
 **--collision**
 (Default: `Prompt`) Sets the handling of output file name collisions. Valid values are: `Overwrite`, `Exit`, `Rename`, `Prompt`.
+
+JSON chats also record the VOD segments Twitch muted in `video.muted_segments` when a Twitch user access token is available. See [Muted segments](#muted-segments).
 
 ## Arguments for mode chatupdate
 #### Updates the embedded emotes, badges, bits, and trims a chat JSON and/or converts a JSON chat to another format
@@ -520,6 +523,32 @@ If the time duration is given as a number without a unit, seconds will be assume
 "Ending" arguments set when trimming ends. For example, `--ending 17s` will make the output end at 17 seconds after the source begins.
 
 If `--beginning 17s` and `--ending 27s` are used together, the resulting output will be of seconds `17-27` of the source and will have a duration of 10 seconds.
+
+### Muted segments
+JSON chat downloads list the VOD segments Twitch's Audio Recognition muted in `video.muted_segments`, using the same objects the [Helix Get Videos](https://dev.twitch.tv/docs/api/reference/videos#get-videos) endpoint returns:
+
+```json
+"muted_segments": [
+  { "offset": 120, "duration": 30 }
+]
+```
+
+`offset` is the number of seconds from the beginning of the VOD, like the chapter offsets, so trimming does not shift it. The field is `null` when the VOD has no muted segments, when a clip is downloaded (the segments of the source VOD do not line up with a clip), or when the Twitch API could not be queried.
+
+The endpoint always reports no muted segments to app access tokens, so a Twitch **user** access token is what actually fills this field. The program reads these keys from the process environment, or from a `.env` file next to the executable (or in the working directory) when the environment does not define them:
+
+```
+TWITCH_CLIENT_ID=your_client_id
+TWITCH_OAUTH_TOKEN=your_user_access_token
+TWITCH_CLIENT_SECRET=your_client_secret
+TWITCH_REFRESH_TOKEN=your_refresh_token
+```
+
+`TWITCH_CLIENT_ID` plus either `TWITCH_OAUTH_TOKEN` or `TWITCH_CLIENT_SECRET` is required. When the user token is rejected (expired, or issued to a different client) and `TWITCH_CLIENT_SECRET` plus `TWITCH_REFRESH_TOKEN` are present, the token pair is refreshed and the new `TWITCH_OAUTH_TOKEN` and `TWITCH_REFRESH_TOKEN` values are written back into the same `.env` file, because Twitch rotates refresh tokens. Every other line of the file is left untouched. When only the client credentials are available, an app access token is requested with the client credentials grant and cached until five minutes before it expires, so a batch of downloads costs a single token request.
+
+The keys are only used for this muted segments lookup; the chat comments are still downloaded exactly as before from the public chat endpoints.
+
+Muted segments are optional metadata: a missing `.env`, a rejected token, or no network connection never fails the download. The chat file records `"muted_segments": null` and the CLI reports the reason.
 
 ### Rendering prerequisites
 For Linux users, ensure both `fontconfig` and `libfontconfig1` are installed. `apt-get install fontconfig libfontconfig1` on Ubuntu.

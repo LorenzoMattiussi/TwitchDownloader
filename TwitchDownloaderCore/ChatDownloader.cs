@@ -342,11 +342,12 @@ namespace TwitchDownloaderCore
         {
             DownloadType downloadType = downloadOptions.Id.All(char.IsDigit) ? DownloadType.Video : DownloadType.Clip;
 
-            var (chatRoot, connectionCount, chaptersTask) = await InitChatRoot(downloadType);
+            var (chatRoot, connectionCount, videoInfoTasks) = await InitChatRoot(downloadType, cancellationToken);
 
-            // Chapters come from a different endpoint and are not needed to download comments, so fetch both at once
+            // Chapters and muted segments come from other endpoints and are not needed to download
+            // comments, so fetch every video metadata task alongside the comments at once
             var commentsTask = DownloadComments(downloadType, chatRoot.video, connectionCount, cancellationToken);
-            await Task.WhenAll(commentsTask, chaptersTask);
+            await Task.WhenAll(videoInfoTasks.Append(commentsTask));
 
             chatRoot.comments = commentsTask.Result;
 
@@ -423,7 +424,7 @@ namespace TwitchDownloaderCore
             }
         }
 
-        private async Task<(ChatRoot chatRoot, int connectionCount, Task chaptersTask)> InitChatRoot(DownloadType downloadType)
+        private async Task<(ChatRoot chatRoot, int connectionCount, List<Task> videoInfoTasks)> InitChatRoot(DownloadType downloadType, CancellationToken cancellationToken)
         {
             var chatRoot = new ChatRoot
             {
@@ -435,7 +436,7 @@ namespace TwitchDownloaderCore
 
             string videoId = downloadOptions.Id;
             int connectionCount;
-            Task chaptersTask;
+            List<Task> videoInfoTasks = [];
 
             if (downloadType == DownloadType.Video)
             {
@@ -461,7 +462,13 @@ namespace TwitchDownloaderCore
                     ? Math.Max((int)downloadLength, 1)
                     : downloadOptions.DownloadThreads;
 
-                chaptersTask = PopulateVideoChaptersAsync(chatRoot, videoId, videoInfoResponse.data.video);
+                videoInfoTasks.Add(PopulateVideoChaptersAsync(chatRoot, videoId, videoInfoResponse.data.video));
+
+                // Only the json export has a place for muted segments, so don't spend a request on other formats
+                if (downloadOptions.DownloadFormat is ChatFormat.Json)
+                {
+                    videoInfoTasks.Add(PopulateVideoMutedSegmentsAsync(chatRoot, videoId, cancellationToken));
+                }
             }
             else
             {
@@ -504,13 +511,13 @@ namespace TwitchDownloaderCore
                     gameDisplayName = clipChapter.node.details.game?.displayName,
                     gameBoxArtUrl = clipChapter.node.details.game?.boxArtURL
                 });
-
-                chaptersTask = Task.CompletedTask;
             }
 
+            // A clip's chapters describe the clip, but muted segments are offset from the start of the
+            // whole VOD, so there is nothing meaningful to record for a clip and it stays null.
             chatRoot.video.id = videoId;
 
-            return (chatRoot, connectionCount, chaptersTask);
+            return (chatRoot, connectionCount, videoInfoTasks);
         }
 
         private async Task PopulateVideoChaptersAsync(ChatRoot chatRoot, string videoId, VideoInfo videoInfo)
@@ -533,6 +540,16 @@ namespace TwitchDownloaderCore
                     gameBoxArtUrl = responseChapter.node.details.game?.boxArtURL
                 });
             }
+        }
+
+        /// <summary>
+        /// Records the segments Twitch muted in the VOD. The offsets stay relative to the start of the
+        /// VOD, exactly like <see cref="Video.chapters"/> and the commented content offsets, so trimming
+        /// does not shift them. Failures leave <see cref="Video.muted_segments"/> null.
+        /// </summary>
+        private async Task PopulateVideoMutedSegmentsAsync(ChatRoot chatRoot, string videoId, CancellationToken cancellationToken)
+        {
+            chatRoot.video.muted_segments = await TwitchHelper.GetVideoMutedSegmentsAsync(long.Parse(videoId), _progress, cancellationToken);
         }
 
         private async Task<List<Comment>> DownloadComments(DownloadType downloadType, Video video, int connectionCount, CancellationToken cancellationToken)
