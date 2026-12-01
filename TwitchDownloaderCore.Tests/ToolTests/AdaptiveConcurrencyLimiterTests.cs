@@ -103,5 +103,57 @@ namespace TwitchDownloaderCore.Tests.ToolTests
             using var after = await limiter.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             Assert.Equal(1, limiter.InFlight);
         }
+
+        [Fact]
+        public async Task RateLimitAllowsInitialBurstThenPacesRequests()
+        {
+            var limiter = new AdaptiveConcurrencyLimiter(
+                maxLimit: 4,
+                minLimit: 1,
+                initialLimit: 4,
+                rampUpSuccesses: 1000,
+                maxRequestsPerSecond: 10,
+                maxBurst: 2);
+
+            var stopwatch = Stopwatch.StartNew();
+
+            // First 2 acquisitions use the burst immediately
+            for (var i = 0; i < 2; i++)
+            {
+                using var lease = await limiter.AcquireAsync(TestContext.Current.CancellationToken);
+            }
+
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(90), $"Initial burst took {stopwatch.Elapsed.TotalMilliseconds:F0}ms.");
+
+            // Next 2 acquisitions must be paced at ~100ms intervals (>= ~150ms for 2 intervals, allowing timer jitter)
+            for (var i = 0; i < 2; i++)
+            {
+                using var lease = await limiter.AcquireAsync(TestContext.Current.CancellationToken);
+            }
+
+            Assert.True(stopwatch.Elapsed >= TimeSpan.FromMilliseconds(150), $"Paced acquisitions completed too fast in {stopwatch.Elapsed.TotalMilliseconds:F0}ms.");
+        }
+
+        [Fact]
+        public async Task RateLimitedConcurrentWaitersAllCompleteWithoutDeadlock()
+        {
+            var limiter = new AdaptiveConcurrencyLimiter(
+                maxLimit: 4,
+                minLimit: 1,
+                initialLimit: 4,
+                rampUpSuccesses: 1000,
+                maxRequestsPerSecond: 20,
+                maxBurst: 1);
+
+            var stopwatch = Stopwatch.StartNew();
+            await Parallel.ForEachAsync(Enumerable.Range(0, 6), TestContext.Current.CancellationToken, async (_, ct) =>
+            {
+                using var lease = await limiter.AcquireAsync(ct);
+                await Task.Delay(5, ct);
+            }).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            // 6 requests at 20 req/s with burst=1 require 5 intervals (~250ms)
+            Assert.True(stopwatch.Elapsed >= TimeSpan.FromMilliseconds(180), $"Expected pacing delay, elapsed {stopwatch.Elapsed.TotalMilliseconds:F0}ms.");
+        }
     }
 }

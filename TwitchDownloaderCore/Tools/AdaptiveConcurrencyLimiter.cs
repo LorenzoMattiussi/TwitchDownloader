@@ -12,14 +12,19 @@ namespace TwitchDownloaderCore.Tools
         private readonly int _maxLimit;
         private readonly int _minLimit;
         private readonly int _rampUpSuccesses;
+        private readonly long _minIntervalTicks;
+        private readonly long _burstSpanTicks;
+        private readonly Timer _wakeupTimer;
 
         private int _limit;
         private int _inFlight;
         private int _successStreak;
         private long _resumeAtTicks;
-        private Timer _cooldownTimer;
+        private long _nextRequestTicks;
+        private long _scheduledWakeupTicks;
+        private bool _timerArmed;
 
-        public AdaptiveConcurrencyLimiter(int maxLimit, int minLimit = 1, int initialLimit = 1, int rampUpSuccesses = 20)
+        public AdaptiveConcurrencyLimiter(int maxLimit, int minLimit = 1, int initialLimit = 1, int rampUpSuccesses = 20, double maxRequestsPerSecond = 0, int maxBurst = 1)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(maxLimit, 1);
             ArgumentOutOfRangeException.ThrowIfLessThan(minLimit, 1);
@@ -27,11 +32,21 @@ namespace TwitchDownloaderCore.Tools
             ArgumentOutOfRangeException.ThrowIfLessThan(initialLimit, minLimit);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(initialLimit, maxLimit);
             ArgumentOutOfRangeException.ThrowIfLessThan(rampUpSuccesses, 1);
+            if (!double.IsFinite(maxRequestsPerSecond) || maxRequestsPerSecond < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxRequestsPerSecond), maxRequestsPerSecond, "Max requests per second must be finite and non-negative.");
+            }
+            ArgumentOutOfRangeException.ThrowIfLessThan(maxBurst, 1);
 
             _maxLimit = maxLimit;
             _minLimit = minLimit;
             _limit = initialLimit;
             _rampUpSuccesses = rampUpSuccesses;
+            _minIntervalTicks = maxRequestsPerSecond > 0
+                ? (long)Math.Ceiling(TimeSpan.TicksPerSecond / maxRequestsPerSecond)
+                : 0;
+            _burstSpanTicks = _minIntervalTicks > 0 ? (long)(maxBurst - 1) * _minIntervalTicks : 0;
+            _wakeupTimer = new Timer(static state => ((AdaptiveConcurrencyLimiter)state).OnWakeup(), this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
 
         public int Limit { get { lock (_sync) { return _limit; } } }
@@ -45,14 +60,17 @@ namespace TwitchDownloaderCore.Tools
             Waiter waiter;
             lock (_sync)
             {
-                if (CanStart(DateTime.UtcNow.Ticks))
+                var nowTicks = DateTime.UtcNow.Ticks;
+                if (CanStart(nowTicks))
                 {
                     _inFlight++;
+                    ReserveRateSlot(nowTicks);
                     return new Releaser(this);
                 }
 
                 waiter = new Waiter(cancellationToken);
                 waiter.Node = _waiters.AddLast(waiter);
+                EnsureWakeupTimer(nowTicks);
             }
 
             try
@@ -128,22 +146,64 @@ namespace TwitchDownloaderCore.Tools
                     cooldown = TimeSpan.FromMinutes(5);
                 }
 
-                var resumeAt = DateTime.UtcNow.Add(cooldown).Ticks;
+                var nowTicks = DateTime.UtcNow.Ticks;
+                var resumeAt = nowTicks + cooldown.Ticks;
+                if (_minIntervalTicks > 0 && _nextRequestTicks < resumeAt)
+                {
+                    _nextRequestTicks = resumeAt;
+                }
+
                 if (resumeAt <= _resumeAtTicks)
                 {
                     return;
                 }
 
                 _resumeAtTicks = resumeAt;
-                ScheduleCooldown(resumeAt);
+                EnsureWakeupTimer(nowTicks);
             }
         }
 
+        private long GetBlockedUntilTicks(long nowTicks)
+        {
+            var blockedUntil = _resumeAtTicks;
+            if (_minIntervalTicks > 0)
+            {
+                var earliestNext = Math.Max(_nextRequestTicks, nowTicks - _burstSpanTicks);
+                if (earliestNext > blockedUntil)
+                {
+                    blockedUntil = earliestNext;
+                }
+            }
+
+            return blockedUntil;
+        }
+
         private bool CanStart(long nowTicks)
-            => _inFlight < _limit && (_resumeAtTicks == 0 || nowTicks >= _resumeAtTicks);
+            => _inFlight < _limit && GetBlockedUntilTicks(nowTicks) <= nowTicks;
+
+        private void ReserveRateSlot(long nowTicks)
+        {
+            if (_minIntervalTicks <= 0)
+            {
+                return;
+            }
+
+            var earliest = nowTicks - _burstSpanTicks;
+            if (_nextRequestTicks < earliest)
+            {
+                _nextRequestTicks = earliest;
+            }
+
+            _nextRequestTicks += _minIntervalTicks;
+        }
 
         private void Pump(long nowTicks)
         {
+            if (_resumeAtTicks != 0 && nowTicks >= _resumeAtTicks)
+            {
+                _resumeAtTicks = 0;
+            }
+
             while (_waiters.First is { } firstNode)
             {
                 if (!CanStart(nowTicks))
@@ -162,38 +222,43 @@ namespace TwitchDownloaderCore.Tools
 
                 waiter.Granted = true;
                 _inFlight++;
+                ReserveRateSlot(nowTicks);
                 waiter.Tcs.TrySetResult(true);
             }
 
-            if (_waiters.Count > 0 && _resumeAtTicks > nowTicks)
-            {
-                ScheduleCooldown(_resumeAtTicks);
-            }
+            EnsureWakeupTimer(nowTicks);
         }
 
-        private void ScheduleCooldown(long resumeAtTicks)
+        private void EnsureWakeupTimer(long nowTicks)
         {
-            var delay = new DateTime(resumeAtTicks, DateTimeKind.Utc) - DateTime.UtcNow;
-            if (delay < TimeSpan.Zero)
+            if (_waiters.Count == 0 || _inFlight >= _limit)
             {
-                delay = TimeSpan.Zero;
+                return;
             }
 
-            _cooldownTimer?.Dispose();
-            _cooldownTimer = new Timer(static state => ((AdaptiveConcurrencyLimiter)state).OnCooldownElapsed(), this, delay, Timeout.InfiniteTimeSpan);
+            var blockedUntil = GetBlockedUntilTicks(nowTicks);
+            if (blockedUntil <= nowTicks)
+            {
+                return;
+            }
+
+            if (_timerArmed && _scheduledWakeupTicks == blockedUntil)
+            {
+                return;
+            }
+
+            var delay = new TimeSpan(blockedUntil - nowTicks);
+            _scheduledWakeupTicks = blockedUntil;
+            _timerArmed = true;
+            _wakeupTimer.Change(delay, Timeout.InfiniteTimeSpan);
         }
 
-        private void OnCooldownElapsed()
+        private void OnWakeup()
         {
             lock (_sync)
             {
-                if (DateTime.UtcNow.Ticks < _resumeAtTicks)
-                {
-                    ScheduleCooldown(_resumeAtTicks);
-                    return;
-                }
-
-                _resumeAtTicks = 0;
+                _timerArmed = false;
+                _scheduledWakeupTicks = 0;
                 Pump(DateTime.UtcNow.Ticks);
             }
         }

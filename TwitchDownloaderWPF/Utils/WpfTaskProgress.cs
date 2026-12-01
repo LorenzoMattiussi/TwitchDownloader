@@ -132,8 +132,11 @@ namespace TwitchDownloaderWPF.Utils
         {
             lock (_writeLock)
             {
-                _handlePercent(percent);
-                _lastPercent = percent;
+                if (_lastPercent != percent)
+                {
+                    _handlePercent(percent);
+                    _lastPercent = percent;
+                }
 
                 if (!_statusIsTemplate)
                 {

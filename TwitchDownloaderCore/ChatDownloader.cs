@@ -60,6 +60,7 @@ namespace TwitchDownloaderCore
             string cursor = "";
             double errorCount = 0;
             double nullCount = 0;
+            int softThrottleCount = 0;
 
             while (runToEnd || latestMessage < videoEnd)
             {
@@ -101,7 +102,6 @@ namespace TwitchDownloaderCore
                         var responseBytes = await httpResponse.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
                         statistics?.AddBytes(responseBytes.Length);
                         commentResponse = JsonSerializer.Deserialize<GqlCommentResponse>(responseBytes, ChatSerialization.WebOptions);
-                        ChatGqlLimiter.ReportSuccess();
                     }
                 }
                 catch (HttpRequestException ex)
@@ -117,7 +117,7 @@ namespace TwitchDownloaderCore
                 }
 
                 // video.comments can be null for some dumb reason
-                if (commentResponse.data.video.comments?.edges is null)
+                if (commentResponse?.data?.video?.comments?.edges is null)
                 {
                     if (++nullCount > 10)
                     {
@@ -128,6 +128,52 @@ namespace TwitchDownloaderCore
                     await Task.Delay((int)(100 * nullCount), cancellationToken);
                     continue;
                 }
+
+                var responseComments = commentResponse.data.video.comments;
+                if (responseComments.edges.Count == 0)
+                {
+                    if (responseComments.pageInfo?.hasNextPage == true)
+                    {
+                        if (++nullCount > 5)
+                        {
+                            _progress.LogWarning($"Received repeated empty comment pages with hasNextPage=true at {latestMessage}s ({cursor}) in range {downloadRange}; stopping section.");
+                            break;
+                        }
+
+                        _progress.LogVerbose($"Received empty comment page with hasNextPage=true at {latestMessage}s ({cursor}) in range {downloadRange}. Current null factor: {nullCount}.");
+                        await Task.Delay((int)(200 * nullCount), cancellationToken);
+                        continue;
+                    }
+
+                    if (IsSoftThrottledEmptyPage(responseComments))
+                    {
+                        var hasSeenComments = !isFirst || (statistics?.Comments ?? 0) > 0;
+                        var maxSoftThrottleRetries = hasSeenComments ? 3 : 1;
+                        if (softThrottleCount < maxSoftThrottleRetries)
+                        {
+                            softThrottleCount++;
+                            var cooldown = TimeSpan.FromSeconds(2 * softThrottleCount);
+                            if (runToEnd)
+                            {
+                                await Task.Delay(cooldown, cancellationToken);
+                            }
+                            else
+                            {
+                                ChatGqlLimiter.ReportThrottled(cooldown);
+                            }
+
+                            _progress.LogVerbose($"Received empty comment page at {latestMessage}s ({cursor}) in range {downloadRange} (possible Twitch soft rate limit). Retrying ({softThrottleCount}/{maxSoftThrottleRetries})...");
+                            continue;
+                        }
+
+                        _progress.LogVerbose($"Empty comment page persisted after {softThrottleCount} retries at {latestMessage}s ({cursor}) in range {downloadRange}; treating as end of section.");
+                    }
+
+                    break;
+                }
+
+                ChatGqlLimiter.ReportSuccess();
+                softThrottleCount = 0;
 
                 const double BACK_OFF_FACTOR = 0.1;
                 nullCount = Math.Max(0, nullCount - BACK_OFF_FACTOR);
@@ -148,12 +194,16 @@ namespace TwitchDownloaderCore
                     }
                 }
 
-                if (!commentResponse.data.video.comments.pageInfo.hasNextPage)
+                if (responseComments.pageInfo?.hasNextPage != true)
                     break;
 
-                cursor = commentResponse.data.video.comments.edges.Last().cursor;
+                cursor = responseComments.edges[^1].cursor;
+                if (string.IsNullOrEmpty(cursor))
+                    break;
 
-                var percent = (int)Math.Floor((latestMessage - videoStart) / videoDuration * 100);
+                var percent = videoDuration > 0
+                    ? (int)Math.Floor((latestMessage - videoStart) / videoDuration * 100)
+                    : 0;
                 if (runToEnd)
                     percent = Math.Min(percent, 99);
 
@@ -189,6 +239,10 @@ namespace TwitchDownloaderCore
 
             return null;
         }
+
+        internal static bool IsSoftThrottledEmptyPage(CommentComments comments)
+            => comments?.edges is { Count: 0 }
+               && comments.pageInfo is not { hasNextPage: true } and not { hasPreviousPage: true };
 
         private List<Comment> ConvertComments(CommentVideo video, DateTime videoCreatedAt)
         {
@@ -369,11 +423,10 @@ namespace TwitchDownloaderCore
                 // Both stages are network-bound and independent, so run them together behind one progress readout
                 _progress.SetTemplateStatus("Finishing Up {0}%", 0);
 
-                var stagePercents = new int[2];
-                void ReportCombined() => _progress.ReportProgress((stagePercents[0] + stagePercents[1]) / 2);
+                var stageTracker = new ChunkProgressTracker(2, combined => _progress.ReportProgress(combined));
 
-                var embedTask = EmbedImages(chatRoot, cancellationToken, percent => { stagePercents[0] = percent; ReportCombined(); });
-                var backfillTask = BackfillUserInfo(chatRoot, cancellationToken, percent => { stagePercents[1] = percent; ReportCombined(); });
+                var embedTask = EmbedImages(chatRoot, cancellationToken, percent => stageTracker.Report(0, percent));
+                var backfillTask = BackfillUserInfo(chatRoot, cancellationToken, percent => stageTracker.Report(1, percent));
 
                 await Task.WhenAll(embedTask, backfillTask);
             }
@@ -564,9 +617,9 @@ namespace TwitchDownloaderCore
             var downloadRanges = GenerateDownloadRanges(videoStart, videoEnd, connectionCount);
             var chunkCount = downloadRanges.Count;
 
-            var percentages = new int[chunkCount];
             var chunkResults = new List<Comment>[chunkCount];
             var statistics = new DownloadStatistics();
+            var progressTracker = new ChunkProgressTracker(chunkCount, overall => _progress.ReportProgress(overall, statistics.GetSpeedText()));
 
             await Parallel.ForEachAsync(Enumerable.Range(0, chunkCount), new ParallelOptions
             {
@@ -577,13 +630,10 @@ namespace TwitchDownloaderCore
                 // The final range runs to the true end of the video to catch the tail
                 var runToEnd = downloadType is DownloadType.Video && !downloadOptions.TrimEnding && i == chunkCount - 1;
 
-                var taskProgress = new Progress<int>(percent =>
-                {
-                    percentages[i] = Math.Clamp(percent, 0, 100);
-                    _progress.ReportProgress(percentages.Sum() / chunkCount, statistics.GetSpeedText());
-                });
+                var taskProgress = new SyncProgress<int>(percent => progressTracker.Report(i, percent));
 
                 chunkResults[i] = await DownloadSection(downloadRanges[i], video.id, video.created_at, runToEnd, taskProgress, token, statistics);
+                progressTracker.Report(i, 100);
             });
 
             _progress.ReportProgress(100);
@@ -713,34 +763,33 @@ namespace TwitchDownloaderCore
             // TODO: Combine this with ChatUpdater in a different file
             // The emote, badge, bit, and GIF sources are independent, so fetch them concurrently (as ChatUpdater does)
             const int FETCH_STAGES = 5;
-            var completedStages = 0;
-            void ReportStageComplete() => ReportFetchProgress(Interlocked.Increment(ref completedStages) * 100 / FETCH_STAGES);
+            var fetchTracker = new ChunkProgressTracker(FETCH_STAGES, ReportFetchProgress);
 
             async Task<List<TwitchEmote>> FetchThirdPartyEmotesAsync()
             {
                 var emotes = await TwitchHelper.GetThirdPartyEmotes(chatRoot.comments, chatRoot.streamer.id, _cacheDir, _progress, bttv: downloadOptions.BttvEmotes, ffz: downloadOptions.FfzEmotes, stv: downloadOptions.StvEmotes, cancellationToken: cancellationToken);
-                ReportStageComplete();
+                fetchTracker.Report(0, 100);
                 return emotes;
             }
 
             async Task<List<TwitchEmote>> FetchFirstPartyEmotesAsync()
             {
                 var emotes = await TwitchHelper.GetEmotes(chatRoot.comments, _cacheDir, _progress, cancellationToken: cancellationToken);
-                ReportStageComplete();
+                fetchTracker.Report(1, 100);
                 return emotes;
             }
 
             async Task<List<ChatBadge>> FetchChatBadgesAsync()
             {
                 var badges = await TwitchHelper.GetChatBadges(chatRoot.comments, chatRoot.streamer.id, _cacheDir, _progress, cancellationToken: cancellationToken);
-                ReportStageComplete();
+                fetchTracker.Report(2, 100);
                 return badges;
             }
 
             async Task<List<CheerEmote>> FetchBitsAsync()
             {
                 var bits = await TwitchHelper.GetBits(chatRoot.comments, _cacheDir, chatRoot.streamer.id.ToString(), _progress, cancellationToken: cancellationToken);
-                ReportStageComplete();
+                fetchTracker.Report(3, 100);
                 return bits;
             }
 
@@ -749,11 +798,15 @@ namespace TwitchDownloaderCore
             {
                 if (!downloadOptions.GiphyGifs || downloadOptions.DownloadFormat is not ChatFormat.Json)
                 {
-                    ReportStageComplete();
+                    fetchTracker.Report(4, 100);
                     return [];
                 }
 
-                return await DownloadGiphyGifs(chatRoot, cancellationToken, ReportFetchProgress, ReportStageComplete);
+                return await DownloadGiphyGifs(
+                    chatRoot,
+                    cancellationToken,
+                    percent => fetchTracker.Report(4, percent),
+                    () => fetchTracker.Report(4, 100));
             }
 
             var thirdPartyEmoteTask = FetchThirdPartyEmotesAsync();
@@ -981,6 +1034,46 @@ namespace TwitchDownloaderCore
                     comment.commenter.created_at = user.createdAt;
                     comment.commenter.bio = user.description;
                     comment.commenter.logo = user.profileImageURL;
+                }
+            }
+        }
+
+        private sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
+        {
+            public void Report(T value) => handler(value);
+        }
+
+        internal sealed class ChunkProgressTracker
+        {
+            private readonly Lock _lock = new();
+            private readonly int[] _chunkPercents;
+            private readonly Action<int> _reportOverall;
+            private int _totalPercent;
+            private int _lastReportedPercent;
+
+            public ChunkProgressTracker(int chunkCount, Action<int> reportOverall)
+            {
+                ArgumentOutOfRangeException.ThrowIfLessThan(chunkCount, 1);
+                ArgumentNullException.ThrowIfNull(reportOverall);
+
+                _chunkPercents = new int[chunkCount];
+                _reportOverall = reportOverall;
+            }
+
+            public void Report(int chunkIndex, int percent)
+            {
+                var clamped = Math.Clamp(percent, 0, 100);
+                lock (_lock)
+                {
+                    if (clamped > _chunkPercents[chunkIndex])
+                    {
+                        _totalPercent += clamped - _chunkPercents[chunkIndex];
+                        _chunkPercents[chunkIndex] = clamped;
+                    }
+
+                    var overall = Math.Max(_lastReportedPercent, _totalPercent / _chunkPercents.Length);
+                    _lastReportedPercent = overall;
+                    _reportOverall(overall);
                 }
             }
         }
