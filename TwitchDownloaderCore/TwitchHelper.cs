@@ -24,16 +24,9 @@ namespace TwitchDownloaderCore
 {
     public static partial class TwitchHelper
     {
-        private static readonly HttpClient httpClient = new(new SocketsHttpHandler
+        private static readonly HttpClient httpClient = new(new PreferHttp2Handler())
         {
-            AutomaticDecompression = DecompressionMethods.All,
-            EnableMultipleHttp2Connections = true
-        })
-        {
-            Timeout = TimeSpan.FromSeconds(60),
-            // GQL and the image CDN both support HTTP/2; let parallel page/image requests multiplex
-            DefaultRequestVersion = HttpVersion.Version20,
-            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrHigher
+            Timeout = TimeSpan.FromSeconds(60)
         };
 
         // Chat embeds (emotes, badges, cheermotes) are hundreds of tiny images. Fetching them one at a

@@ -10,17 +10,8 @@ namespace TwitchDownloaderCore.Tools
         private const int MaxConcurrency = 12;
         private const int MinConcurrency = 2;
         private const int InitialConcurrency = 4;
-        // Twitch GQL silently soft-throttles VideoCommentsByOffsetOrCursor at ~100 requests per 10s
-        // by returning empty edges with hasNextPage=false; stay comfortably below that ceiling.
-        private const double MaxRequestsPerSecond = 8.0;
-        private const int MaxBurst = 4;
 
-        private static readonly AdaptiveConcurrencyLimiter Limiter = new(
-            MaxConcurrency,
-            MinConcurrency,
-            InitialConcurrency,
-            maxRequestsPerSecond: MaxRequestsPerSecond,
-            maxBurst: MaxBurst);
+        private static readonly AdaptiveConcurrencyLimiter Limiter = new(MaxConcurrency, MinConcurrency, InitialConcurrency);
 
         public static ValueTask<IDisposable> AcquireAsync(CancellationToken cancellationToken) => Limiter.AcquireAsync(cancellationToken);
 

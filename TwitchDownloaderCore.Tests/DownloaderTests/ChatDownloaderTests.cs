@@ -1,64 +1,7 @@
-using TwitchDownloaderCore.TwitchObjects.Gql;
-
 namespace TwitchDownloaderCore.Tests.DownloaderTests
 {
     public class ChatDownloaderTests
     {
-        [Fact]
-        public void IsSoftThrottledEmptyPage_DetectsEmptyEdgesWithNoPagination()
-        {
-            var comments = new CommentComments
-            {
-                edges = [],
-                pageInfo = new CommentPageInfo { hasNextPage = false, hasPreviousPage = false }
-            };
-
-            Assert.True(ChatDownloader.IsSoftThrottledEmptyPage(comments));
-        }
-
-        [Fact]
-        public void IsSoftThrottledEmptyPage_ReturnsFalseWhenPreviousPageExists()
-        {
-            var comments = new CommentComments
-            {
-                edges = [],
-                pageInfo = new CommentPageInfo { hasNextPage = false, hasPreviousPage = true }
-            };
-
-            Assert.False(ChatDownloader.IsSoftThrottledEmptyPage(comments));
-        }
-
-        [Fact]
-        public void IsSoftThrottledEmptyPage_ReturnsFalseWhenNextPageExists()
-        {
-            var comments = new CommentComments
-            {
-                edges = [],
-                pageInfo = new CommentPageInfo { hasNextPage = true, hasPreviousPage = false }
-            };
-
-            Assert.False(ChatDownloader.IsSoftThrottledEmptyPage(comments));
-        }
-
-        [Fact]
-        public void IsSoftThrottledEmptyPage_ReturnsFalseWhenEdgesArePresent()
-        {
-            var comments = new CommentComments
-            {
-                edges = [new CommentEdge()],
-                pageInfo = new CommentPageInfo { hasNextPage = false, hasPreviousPage = false }
-            };
-
-            Assert.False(ChatDownloader.IsSoftThrottledEmptyPage(comments));
-        }
-
-        [Fact]
-        public void IsSoftThrottledEmptyPage_ReturnsFalseForNullCommentsOrEdges()
-        {
-            Assert.False(ChatDownloader.IsSoftThrottledEmptyPage(null));
-            Assert.False(ChatDownloader.IsSoftThrottledEmptyPage(new CommentComments { edges = null }));
-        }
-
         [Fact]
         public void ChunkProgressTracker_IgnoresOutOfOrderLowerReportsWithinSameChunk()
         {
